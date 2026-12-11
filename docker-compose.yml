@@ -1,7 +1,6 @@
 services:
   semantic-search:
     build: .
-    container_name: semantic-search
     restart: unless-stopped
 
     # An uncapped container that OOMs can take the whole host with it.
@@ -20,6 +19,7 @@ services:
       RERANK_POOL: "10"
       RERANK_SNIPPET_CHARS: "240"
       REINDEX_SEC: "900"
+      SPACE_NAME: ${SPACE_NAME:?set SPACE_NAME to the memory space this index serves}
 
     volumes:
       # The corpus is mounted READ-ONLY. This service only ever reads notes;
@@ -31,7 +31,17 @@ services:
 
     ports:
       # Bound to loopback on purpose: do not publish this to a public interface.
-      - "127.0.0.1:8089:8080"
+      - "${PUBLISH_PORT:-127.0.0.1:8089}:8080"
+    networks:
+      default: {}
+      vault-spaces:
+        aliases:
+          - semantic-search-${SPACE_NAME:?set SPACE_NAME to the memory space this index serves}
 
 volumes:
   index-data:
+
+networks:
+  vault-spaces:
+    external: true
+    name: ${VAULT_SPACES_NETWORK:-nexgen-vault-spaces}

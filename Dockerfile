@@ -10,7 +10,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY src/rag_index.py src/rag_rerank.py ./
+COPY src/rag_audit.py src/rag_index.py src/rag_rerank.py ./
 COPY src/rag_server.py ./rag_server.py
 COPY synonyms.example.json ./synonyms.json
 

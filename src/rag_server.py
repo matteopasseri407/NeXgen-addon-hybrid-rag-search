@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Server semantico model2vec — potion-multilingual-128M da disco locale."""
 import os, re, json, time, threading, urllib.parse
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 import rag_index as RI
 import rag_rerank as RR
+from rag_audit import write_search_audit
 
 VAULT = os.environ.get("VAULT", "/vault")
 DATA = os.environ.get("DATA", "/data")
@@ -99,14 +101,15 @@ def embed_query(q):
 
 _lock = threading.Lock()
 _state = {"ids": np.array([], dtype=np.int64), "paths": np.array([], dtype=object),
-          "M": np.zeros((0, 1), dtype=np.float32), "built_at": None, "n": 0, "files": 0}
+          "M": np.zeros((0, 1), dtype=np.float32), "built_at": None, "n": 0, "files": 0,
+          "source_updated_at": None}
 
 def _reload_state():
     conn = RI.connect(DB)
     try:
         ids, paths, M = RI.load_matrix(conn)
         built = RI._meta_get(conn, "built_at")
-        nfiles = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        nfiles, newest = conn.execute("SELECT COUNT(*), MAX(mtime) FROM files").fetchone()
     finally:
         conn.close()
     with _lock:
@@ -114,11 +117,14 @@ def _reload_state():
         _state["built_at"] = built
         _state["n"] = int(M.shape[0])
         _state["files"] = int(nfiles)
+        _state["source_updated_at"] = datetime.fromtimestamp(newest, timezone.utc).isoformat() if newest else None
 
 def _index_once():
+    exclude_parts, exclude_prefixes = RI.load_exclusions(VAULT)
     conn = RI.connect(DB)
     try:
-        RI.incremental_index(conn, VAULT, embed_docs, EMBED_MODEL_ID)
+        RI.incremental_index(conn, VAULT, embed_docs, EMBED_MODEL_ID,
+                             exclude_parts=exclude_parts, exclude_prefixes=exclude_prefixes)
     finally:
         conn.close()
     _reload_state()
@@ -246,6 +252,7 @@ def search(q, k=5):
     finally:
         conn.close()
 
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, obj):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -260,9 +267,17 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         if u.path == "/health":
             with _lock:
+                try:
+                    built = datetime.fromisoformat(_state["built_at"].replace("Z", "+00:00"))
+                    fresh = (datetime.now(timezone.utc) - built).total_seconds() <= max(3600, REINDEX_SEC * 2)
+                except (AttributeError, ValueError):
+                    fresh = False
                 self._send(200, {"status": "ok", "reranker": bool(RERANK_ENABLED and RR.available()),
                                  "chunks": _state["n"], "files": _state["files"],
                                  "model": EMBED_MODEL_ID, "built_at": _state["built_at"],
+                                 "source_updated_at": _state["source_updated_at"],
+                                 "index_ready": bool(_state["built_at"] and _state["files"]),
+                                 "index_fresh": fresh,
                                  "ok": True})
             return
         if u.path == "/search":
@@ -276,8 +291,11 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 k = 5
             try:
-                self._send(200, {"query": q, "results": search(q, k)})
+                results = search(q, k)
+                write_search_audit(self.headers.get("X-Vault-Computer"), len(results), log=lambda line: print(line, flush=True))
+                self._send(200, {"query": q, "results": results})
             except Exception as e:
+                write_search_audit(self.headers.get("X-Vault-Computer"), 0, log=lambda line: print(line, flush=True))
                 self._send(500, {"error": repr(e)})
             return
         self._send(404, {"error": "not found"})

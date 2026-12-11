@@ -11,14 +11,18 @@ Storage (in /data, volume persistente):
   - i vettori restano nel DB (BLOB per chunk): cosi' l'embedding e' VERAMENTE
     incrementale (si ri-embeddano solo i chunk dei file nuovi/cambiati).
 
-Esclusioni: VCS/editor metadata sempre, piu' quelle configurate via env
-  (EXCLUDE_PARTS / EXCLUDE_PREFIX). Escludi la tua directory di segreti e
+Esclusioni: VCS/editor metadata sempre, piu' quelle configurate in
+  03-INFRA/semantic-search.json nel Vault o via env (EXCLUDE_PARTS / EXCLUDE_PREFIX).
+  Escludi la tua directory di segreti e
   qualunque output generato che duplichi contenuto canonico sotto un secondo
   path -- un duplicato stantio confonde un giudice per-contenuto come il
   reranker, che lo legge come altrettanto rilevante.
 """
 import os, re, glob, time, json, hashlib, sqlite3
 import numpy as np
+
+REQUIRED_EXCLUDE_PARTS = (".git", ".obsidian", "99-SECRETS")
+CONFIG_RELATIVE_PATH = os.path.join("03-INFRA", "semantic-search.json")
 
 def _env_tuple(name, default):
     raw = os.environ.get(name)
@@ -27,7 +31,7 @@ def _env_tuple(name, default):
     return tuple(p.strip() for p in raw.split(",") if p.strip())
 
 # Componenti di path esclusi a qualunque livello (es. la tua dir di segreti).
-EXCLUDE_PARTS = _env_tuple("EXCLUDE_PARTS", (".git", ".obsidian"))
+EXCLUDE_PARTS = tuple(dict.fromkeys((*REQUIRED_EXCLUDE_PARTS, *_env_tuple("EXCLUDE_PARTS", ()))))
 # sanitize/build/: generated pre-split engine snapshot, duplicate content of
 # real canonical notes under a different path. Indexing it means every query
 # that matches a canonical note ALSO matches its stale twin here, splitting
@@ -38,6 +42,32 @@ EXCLUDE_PARTS = _env_tuple("EXCLUDE_PARTS", (".git", ".obsidian"))
 # architecture review, independent of the reranker.
 # Prefissi di path esclusi (relativi alla radice del corpus).
 EXCLUDE_PREFIX = _env_tuple("EXCLUDE_PREFIX", ())
+
+
+def load_exclusions(vault):
+    """Read extra index exclusions from this archive; malformed config fails closed."""
+    path = os.path.join(vault, CONFIG_RELATIVE_PATH)
+    try:
+        with open(path, encoding="utf-8") as source:
+            config = json.load(source)
+    except FileNotFoundError:
+        config = {}
+    if not isinstance(config, dict) or set(config) - {"exclude_parts", "exclude_prefixes"}:
+        raise ValueError(f"invalid semantic-search config: {CONFIG_RELATIVE_PATH}")
+    parts = config.get("exclude_parts", [])
+    prefixes = config.get("exclude_prefixes", [])
+    if not isinstance(parts, list) or not all(isinstance(item, str) and item for item in parts):
+        raise ValueError("exclude_parts must be a list of non-empty strings")
+    if not isinstance(prefixes, list) or not all(isinstance(item, str) and item for item in prefixes):
+        raise ValueError("exclude_prefixes must be a list of non-empty strings")
+    for prefix in prefixes:
+        normalized = prefix.replace("\\", "/").strip("/")
+        if not normalized or normalized.startswith("/") or ".." in normalized.split("/"):
+            raise ValueError("exclude_prefixes must be relative paths inside the Vault")
+    return (
+        tuple(dict.fromkeys((*REQUIRED_EXCLUDE_PARTS, *EXCLUDE_PARTS, *parts))),
+        tuple(dict.fromkeys((*EXCLUDE_PREFIX, *(item.replace("\\", "/").strip("/") for item in prefixes)))),
+    )
 
 CHUNK_WORDS = 250
 OVERLAP_WORDS = 50
@@ -57,13 +87,15 @@ def rel(vault, path):
     return os.path.relpath(path, vault).replace("\\", "/")
 
 
-def iter_notes(vault):
+def iter_notes(vault, exclude_parts=None, exclude_prefixes=None):
+    exclude_parts = EXCLUDE_PARTS if exclude_parts is None else exclude_parts
+    exclude_prefixes = EXCLUDE_PREFIX if exclude_prefixes is None else exclude_prefixes
     for p in glob.glob(os.path.join(vault, "**", "*.md"), recursive=True):
         r = rel(vault, p)
         parts = r.split("/")
-        if any(part in EXCLUDE_PARTS for part in parts):
+        if any(part in exclude_parts for part in parts):
             continue
-        if any(r.startswith(pre) for pre in EXCLUDE_PREFIX):
+        if any(r == pre or r.startswith(pre.rstrip("/") + "/") for pre in exclude_prefixes):
             continue
         yield r, p
 
@@ -135,7 +167,7 @@ def _delete_path(conn, path):
     conn.execute("DELETE FROM files WHERE path=?", (path,))
 
 
-def incremental_index(conn, vault, embed_docs, model_name, log=print):
+def incremental_index(conn, vault, embed_docs, model_name, log=print, *, exclude_parts=None, exclude_prefixes=None):
     """embed_docs(list[str]) -> np.ndarray[float32] (gia' col prefisso 'passage/document').
     Ritorna dict di statistiche."""
     t0 = time.time()
@@ -151,7 +183,7 @@ def incremental_index(conn, vault, embed_docs, model_name, log=print):
         conn.commit()
 
     on_disk = {}
-    for r, p in iter_notes(vault):
+    for r, p in iter_notes(vault, exclude_parts, exclude_prefixes):
         on_disk[r] = p
 
     db_files = {row[0]: (row[1], row[2]) for row in conn.execute("SELECT path, file_hash, mtime FROM files").fetchall()}

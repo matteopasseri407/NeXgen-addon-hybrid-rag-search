@@ -32,7 +32,8 @@ The cause: the corpus leans heavily on the title/filename signal (`W_TITLE=0.6` 
 
 ```bash
 cp .env.example .env
-CORPUS_PATH=/path/to/your/markdown docker compose up --build
+docker network create nexgen-vault-spaces
+SPACE_NAME=common CORPUS_PATH=/path/to/your/markdown docker compose up --build
 
 curl 'http://127.0.0.1:8089/health'
 curl -G 'http://127.0.0.1:8089/search' --data-urlencode 'q=your query' --data-urlencode 'k=5'
@@ -115,6 +116,49 @@ Reports hits@1, hits@5, MRR and latency. `eval/queries.example.json` shows the f
 - Not a general-purpose RAG framework. It indexes Markdown files and returns ranked passages. There is no generation step, no agent loop, no chunk-level citation machinery.
 - Not a benchmark contribution. Twenty queries on one 202-file corpus measures *this* system on *this* content. It is enough to catch a regression and not enough to generalize.
 - The comments and log lines in `src/` are in Italian. This is the original production code, published as it runs.
+
+## Memory spaces
+
+Run one Compose project for each Vault archive. Each project scans only its own
+read-only `CORPUS_PATH` and receives a project-scoped `index-data` volume. Set
+`SPACE_NAME` to the registry name and choose a different `HOST_PORT` for each
+instance. The container publishes a matching `semantic-search-<space>` alias
+on the shared `nexgen-vault-spaces` Docker network; the corresponding
+`vault-mcp` instance connects only to that alias. Do not mount multiple Vaults
+into one RAG process.
+
+Create the shared network once, then start each instance from its own archive:
+
+```bash
+docker network create nexgen-vault-spaces
+SPACE_NAME=common CORPUS_PATH=/opt/knowledge-vault PUBLISH_PORT=127.0.0.1:8089 \
+  docker compose -p semantic-common up -d --build
+SPACE_NAME=administration CORPUS_PATH=/opt/vault-administration PUBLISH_PORT=127.0.0.1:8090 \
+  docker compose -p semantic-administration up -d --build
+```
+
+On Windows PowerShell, set the three environment variables before each
+`docker compose` command. The first index is built during startup; each
+subsequent scan refreshes that space's own index.
+
+Optional `03-INFRA/semantic-search.json` in each Vault controls additional
+exclusions. For example:
+
+```json
+{
+  "exclude_prefixes": [
+    "03-INFRA/scripts/local-models/bench/cases/"
+  ]
+}
+```
+
+`.git`, `.obsidian`, and `99-SECRETS` remain excluded regardless of this file.
+The service reads the file again before each index refresh. A malformed file
+stops that refresh and is reported in the container log.
+
+Each `/search` request writes one JSON log row with the UTC time, the verified
+computer ID supplied by `vault-mcp`, the tool name, and the number of results.
+The query and result contents are never logged.
 
 ## Sintesi in italiano
 
