@@ -48,6 +48,24 @@ class SpaceIndexTests(unittest.TestCase):
             self.assertEqual(found, {"visible.md"})
             self.assertIn("99-SECRETS", parts)
 
+    def test_a_malformed_exclusion_file_skips_the_refresh_and_says_so(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            vault = Path(temporary)
+            (vault / "visible.md").write_text("# Visible note\n", encoding="utf-8")
+            config = vault / "03-INFRA" / "semantic-search.json"
+            config.parent.mkdir(parents=True, exist_ok=True)
+            config.write_text("{not json", encoding="utf-8")
+            lines = []
+
+            self.assertIsNone(index.load_exclusions_or_none(str(vault), log=lines.append))
+
+            self.assertEqual(len(lines), 1)
+            self.assertIn("aggiornamento saltato", lines[0])
+            # Never "no exclusions": indexing without a rule it could not read would publish notes
+            # the owner meant to keep out.
+            with self.assertRaises(ValueError):
+                index.load_exclusions(str(vault))
+
     def test_each_space_database_contains_only_its_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -77,6 +95,28 @@ class SpaceIndexTests(unittest.TestCase):
                 "common": {"common.md"},
                 "administration": {"administration.md"},
             })
+
+
+COMPOSE = Path(__file__).resolve().parents[1] / "docker-compose.yml"
+
+
+class SpaceComposeTests(unittest.TestCase):
+    """The shipped compose file, read as text: no Docker and no YAML dependency in the image."""
+
+    def test_the_index_volume_is_named_after_its_space(self):
+        text = COMPOSE.read_text(encoding="utf-8")
+        top_level_volumes = text.split("\nvolumes:", 1)[1]
+
+        self.assertIn("index-data:", top_level_volumes)
+        self.assertIn('name: "nexgen-index-${SPACE_NAME:?', top_level_volumes)
+        # The same mount key everywhere: renaming it would quietly attach a new, empty volume.
+        self.assertIn("- index-data:/data", text)
+
+    def test_every_instance_is_told_its_space_and_its_secret(self):
+        text = COMPOSE.read_text(encoding="utf-8")
+
+        self.assertIn("SPACE_NAME: ${SPACE_NAME:?", text)
+        self.assertIn("SEMANTIC_TOKEN: ${SEMANTIC_TOKEN:?", text)
 
 
 if __name__ == "__main__":

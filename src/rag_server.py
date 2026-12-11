@@ -4,6 +4,7 @@ import os, re, json, time, threading, urllib.parse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
+import rag_auth
 import rag_index as RI
 import rag_rerank as RR
 from rag_audit import write_search_audit
@@ -120,7 +121,12 @@ def _reload_state():
         _state["source_updated_at"] = datetime.fromtimestamp(newest, timezone.utc).isoformat() if newest else None
 
 def _index_once():
-    exclude_parts, exclude_prefixes = RI.load_exclusions(VAULT)
+    """One refresh; a Vault whose exclusion file is unusable skips it and keeps serving the old index."""
+    exclusions = RI.load_exclusions_or_none(VAULT, log=lambda line: print(line, flush=True))
+    if exclusions is None:
+        _reload_state()
+        return False
+    exclude_parts, exclude_prefixes = exclusions
     conn = RI.connect(DB)
     try:
         RI.incremental_index(conn, VAULT, embed_docs, EMBED_MODEL_ID,
@@ -128,6 +134,7 @@ def _index_once():
     finally:
         conn.close()
     _reload_state()
+    return True
 
 def _reindex_loop():
     while True:
@@ -282,6 +289,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if u.path == "/search":
             qs = urllib.parse.parse_qs(u.query)
+            if not rag_auth.authorized(self.headers.get("Authorization"), rag_auth.token_from_env()):
+                # One row even for a refusal: a wrong token is a deployment fault someone must see.
+                write_search_audit(0, log=lambda line: print(line, flush=True))
+                self._send(401, {"error": "unauthorized"})
+                return
             q = (qs.get("q", [""])[0]).strip()
             if not q:
                 self._send(400, {"error": "parametro q mancante"})
@@ -292,18 +304,27 @@ class Handler(BaseHTTPRequestHandler):
                 k = 5
             try:
                 results = search(q, k)
-                write_search_audit(self.headers.get("X-Vault-Computer"), len(results), log=lambda line: print(line, flush=True))
+                write_search_audit(len(results), log=lambda line: print(line, flush=True))
                 self._send(200, {"query": q, "results": results})
             except Exception as e:
-                write_search_audit(self.headers.get("X-Vault-Computer"), 0, log=lambda line: print(line, flush=True))
+                write_search_audit(0, log=lambda line: print(line, flush=True))
                 self._send(500, {"error": repr(e)})
             return
         self._send(404, {"error": "not found"})
 
 def main():
+    rag_auth.require_token()  # nessuna ricerca senza il segreto dello spazio
     os.makedirs(DATA, exist_ok=True)
     print("[boot] indicizzazione iniziale...", flush=True)
-    _index_once()
+    try:
+        _index_once()
+    except Exception as e:
+        # Un indice che non si aggiorna non deve spegnere un servizio che sa ancora rispondere.
+        print(f"[boot] indicizzazione iniziale fallita, uso l'indice su disco: {e!r}", flush=True)
+        try:
+            _reload_state()
+        except Exception as again:
+            print(f"[boot] nessun indice disponibile: {again!r}", flush=True)
     with _lock:
         print(f"[boot] pronto: {_state['n']} chunk, built_at={_state['built_at']}", flush=True)
     threading.Thread(target=_reindex_loop, daemon=True).start()

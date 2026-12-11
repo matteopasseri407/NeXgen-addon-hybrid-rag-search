@@ -33,11 +33,17 @@ The cause: the corpus leans heavily on the title/filename signal (`W_TITLE=0.6` 
 ```bash
 cp .env.example .env
 docker network create nexgen-vault-spaces
-SPACE_NAME=common CORPUS_PATH=/path/to/your/markdown docker compose up --build
+# One secret per space: generate it once and keep it out of this directory.
+SPACE_NAME=common SEMANTIC_TOKEN="$(openssl rand -hex 24)" CORPUS_PATH=/path/to/your/markdown \
+  docker compose up --build
 
 curl 'http://127.0.0.1:8089/health'
-curl -G 'http://127.0.0.1:8089/search' --data-urlencode 'q=your query' --data-urlencode 'k=5'
+curl -H "Authorization: Bearer $SEMANTIC_TOKEN" \
+  -G 'http://127.0.0.1:8089/search' --data-urlencode 'q=your query' --data-urlencode 'k=5'
 ```
+
+`/search` refuses a call without the space's token (HTTP 401); `/health` stays open because it answers
+with counts and timestamps only, never note text.
 
 The reranker weights are not committed — 118 MB of ONNX does not belong in a git repository. To enable stage 4:
 
@@ -93,7 +99,7 @@ The retrieval path is the dependency of an agent's answer, so it degrades rather
 
 ## Interface
 
-`GET /search?q=<query>&k=<int>` →
+`GET /search?q=<query>&k=<int>` with `Authorization: Bearer <SEMANTIC_TOKEN>` →
 
 ```json
 { "query": "...", "results": [ { "path": "...", "title": "...", "score": 0.87, "snippet": "..." } ] }
@@ -120,24 +126,26 @@ Reports hits@1, hits@5, MRR and latency. `eval/queries.example.json` shows the f
 ## Memory spaces
 
 Run one Compose project for each Vault archive. Each project scans only its own
-read-only `CORPUS_PATH` and receives a project-scoped `index-data` volume. Set
-`SPACE_NAME` to the registry name and choose a different `HOST_PORT` for each
-instance. The container publishes a matching `semantic-search-<space>` alias
-on the shared `nexgen-vault-spaces` Docker network; the corresponding
-`vault-mcp` instance connects only to that alias. Do not mount multiple Vaults
-into one RAG process.
+read-only `CORPUS_PATH` and writes to its own `index-data` volume. Set
+`SPACE_NAME` to the registry name, give it its own `SEMANTIC_TOKEN`, and choose
+a different host port for each instance. The volume is named
+`nexgen-index-<space>` after `SPACE_NAME` itself, so two spaces started from
+the same folder can never share an index, whether or not `-p` is passed. The
+container publishes a matching `semantic-search-<space>` alias on the shared
+`nexgen-vault-spaces` Docker network; the corresponding `vault-mcp` instance
+connects only to that alias. Do not mount multiple Vaults into one RAG process.
 
 Create the shared network once, then start each instance from its own archive:
 
 ```bash
 docker network create nexgen-vault-spaces
-SPACE_NAME=common CORPUS_PATH=/opt/knowledge-vault PUBLISH_PORT=127.0.0.1:8089 \
-  docker compose -p semantic-common up -d --build
-SPACE_NAME=administration CORPUS_PATH=/opt/vault-administration PUBLISH_PORT=127.0.0.1:8090 \
-  docker compose -p semantic-administration up -d --build
+SPACE_NAME=common SEMANTIC_TOKEN="$(openssl rand -hex 24)" CORPUS_PATH=/opt/knowledge-vault \
+  PUBLISH_PORT=127.0.0.1:8089 docker compose -p semantic-common up -d --build
+SPACE_NAME=administration SEMANTIC_TOKEN="$(openssl rand -hex 24)" CORPUS_PATH=/opt/vault-administration \
+  PUBLISH_PORT=127.0.0.1:8090 docker compose -p semantic-administration up -d --build
 ```
 
-On Windows PowerShell, set the three environment variables before each
+On Windows PowerShell, set the environment variables before each
 `docker compose` command. The first index is built during startup; each
 subsequent scan refreshes that space's own index.
 
@@ -154,11 +162,19 @@ exclusions. For example:
 
 `.git`, `.obsidian`, and `99-SECRETS` remain excluded regardless of this file.
 The service reads the file again before each index refresh. A malformed file
-stops that refresh and is reported in the container log.
+skips that refresh, logs the error, and the service keeps answering from the
+index it already has; it never indexes without a rule it could not read, and
+never stops for it.
 
-Each `/search` request writes one JSON log row with the UTC time, the verified
-computer ID supplied by `vault-mcp`, the tool name, and the number of results.
-The query and result contents are never logged.
+Each `/search` request writes one JSON log row with the UTC time, the tool name,
+the number of results, and a `computer` field that says `unverified`. One
+secret per space cannot prove which machine asked, so the row does not repeat
+whatever name the caller claims. The query and result contents are never
+logged.
+
+`/search` requires `Authorization: Bearer <SEMANTIC_TOKEN>`; a call without it
+gets HTTP 401 and a row with zero results. `/health` stays open: it answers with
+counts and timestamps only, no note text.
 
 ## Sintesi in italiano
 

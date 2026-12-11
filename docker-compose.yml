@@ -20,6 +20,9 @@ services:
       RERANK_SNIPPET_CHARS: "240"
       REINDEX_SEC: "900"
       SPACE_NAME: ${SPACE_NAME:?set SPACE_NAME to the memory space this index serves}
+      # The secret this space's MCP server sends on every search. Required: an index of notes never
+      # serves without one. Generated once per space by the engine's deploy into a private env file.
+      SEMANTIC_TOKEN: ${SEMANTIC_TOKEN:?set SEMANTIC_TOKEN to this space's search secret}
 
     volumes:
       # The corpus is mounted READ-ONLY. This service only ever reads notes;
@@ -39,7 +42,11 @@ services:
           - semantic-search-${SPACE_NAME:?set SPACE_NAME to the memory space this index serves}
 
 volumes:
+  # Named after its space, never after the Compose project: two spaces started from the same folder must
+  # not share an index, and `-p` is an option a person can forget. The key stays `index-data` so the
+  # service's mount does not change.
   index-data:
+    name: "nexgen-index-${SPACE_NAME:?set SPACE_NAME to the memory space this index serves}"
 
 networks:
   vault-spaces:

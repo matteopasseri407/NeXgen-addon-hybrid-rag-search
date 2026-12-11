@@ -69,6 +69,20 @@ def load_exclusions(vault):
         tuple(dict.fromkeys((*EXCLUDE_PREFIX, *(item.replace("\\", "/").strip("/") for item in prefixes)))),
     )
 
+
+def load_exclusions_or_none(vault, log=print):
+    """Extra exclusions, or None when this archive's file is unusable.
+
+    A file that cannot be read or parsed must never index what it asked to leave out, and must never take
+    the search service down: the caller skips this refresh and keeps answering from the last good index.
+    """
+    try:
+        return load_exclusions(vault)
+    except (OSError, ValueError) as exc:
+        log(f"[index] esclusioni non valide in {CONFIG_RELATIVE_PATH}, aggiornamento saltato: {exc}")
+        return None
+
+
 CHUNK_WORDS = 250
 OVERLAP_WORDS = 50
 EMBED_BATCH = 64
